@@ -6,3 +6,6 @@ xcuserdata/
 Signing.local.xcconfig
 .serena/
 .enola/
+
+# Optional local speech model weights (downloaded separately).
+/ios/LocalModels/

@@ -85,7 +85,7 @@ struct ModelSetupView: View {
             }
             .fileImporter(
                 isPresented: $isImporting,
-                allowedContentTypes: [.folder],
+                allowedContentTypes: importingSlot.flatMap { selections[$0] } == .shrutiCQ4 ? [.data, .folder] : [.folder],
                 allowsMultipleSelection: false
             ) { result in
                 guard let slot = importingSlot else { return }
@@ -97,7 +97,7 @@ struct ModelSetupView: View {
                     showInstallNotice()
                     Task { await store.importModel(model, from: url, into: slot) }
                 case .failure(let error):
-                    store.errorMessage = "Could not open the selected folder: \(error.localizedDescription)"
+                    store.errorMessage = "Could not open the selected model: \(error.localizedDescription)"
                 }
             }
             .confirmationDialog(
@@ -189,7 +189,7 @@ struct ModelSetupView: View {
 
     private func slotCard(_ slot: ModelSlot) -> some View {
         let installedModel = store.model(in: slot)
-        let defaultModel: SpeechModelID = slot == .first ? .parakeetUltra : .whisperLargeV3Turbo
+        let defaultModel: SpeechModelID = slot == .first ? .parakeetUltra : .shrutiCQ4
         let model = installedModel ?? selections[slot] ?? defaultModel
         let isActive = store.activeSlot == slot
 

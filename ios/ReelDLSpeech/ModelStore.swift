@@ -4,6 +4,7 @@ import Observation
 
 enum SpeechModelID: String, CaseIterable, Identifiable {
     case parakeetUltra
+    case shrutiCQ4
     case whisperTiny = "openai_whisper-tiny"
     case whisperTinyEnglish = "openai_whisper-tiny.en"
     case whisperBase = "openai_whisper-base"
@@ -36,6 +37,7 @@ enum SpeechModelID: String, CaseIterable, Identifiable {
 
     var title: String {
         if self == .parakeetUltra { return "Parakeet Ultra" }
+        if self == .shrutiCQ4 { return "Shruti CQ4 · 29.5 MB" }
         return rawValue
             .replacingOccurrences(of: "openai_whisper-", with: "Whisper ")
             .replacingOccurrences(of: "distil-whisper_distil-", with: "Distil Whisper ")
@@ -83,6 +85,7 @@ final class ModelStore {
     private let encoderPrecision: ParakeetEncoderPrecision = .int8
     private let fileManager = FileManager.default
     private let hindiTranscriber = HindiSpeechTranscriber()
+    private let shrutiTranscriber = ShrutiSpeechTranscriber()
     private static let selectedModelKey = "selectedSpeechModelID"
     private static let slotsKey = "installedSpeechModelSlots"
     private static let activeSlotKey = "activeSpeechModelSlot"
@@ -229,7 +232,7 @@ final class ModelStore {
         guard slotModels.isEmpty else { return }
         var installed: [SpeechModelID] = []
         if AsrModels.modelsExist(at: modelDirectory, version: version, encoderPrecision: encoderPrecision) { installed.append(.parakeetUltra) }
-        installed += SpeechModelID.allCases.filter { $0 != .parakeetUltra && hindiTranscriber.isModelInstalled(variant: $0.rawValue) }
+        installed += SpeechModelID.allCases.filter { $0 != .parakeetUltra && isInstalled($0) }
         guard !installed.isEmpty else { return }
         var values: [String: String] = [:]
         for (slot, model) in zip(ModelSlot.allCases, installed.prefix(2)) { values[String(slot.rawValue)] = model.rawValue }
@@ -255,7 +258,7 @@ final class ModelStore {
 
     private var installedWhisperVariants: [String] {
         var variants = SpeechModelID.allCases
-            .filter { $0 != .parakeetUltra }
+            .filter { $0 != .parakeetUltra && $0 != .shrutiCQ4 }
             .map(\.rawValue)
             .filter { hindiTranscriber.isModelInstalled(variant: $0) }
         if hindiTranscriber.isModelInstalled(), !variants.contains(HindiSpeechTranscriber.modelID) {
@@ -274,7 +277,7 @@ final class ModelStore {
             version: version,
             encoderPrecision: encoderPrecision
         )
-        isHindiReady = installedWhisperVariants.count > 0
+        isHindiReady = shrutiTranscriber.isModelInstalled() || installedWhisperVariants.contains { SpeechModelID(rawValue: $0)?.supportsMultilingualSpeech == true }
         status = isSelectedModelInstalled ? "Ready for offline transcription" : "\(selectedModel.title) is not installed"
     }
 
@@ -335,7 +338,11 @@ final class ModelStore {
         }
 
         do {
-            try await hindiTranscriber.downloadModel(variant: variant)
+            if variant == SpeechModelID.shrutiCQ4.rawValue {
+                try await shrutiTranscriber.downloadModel()
+            } else {
+                try await hindiTranscriber.downloadModel(variant: variant)
+            }
         } catch {
             errorMessage = "Hindi model download failed: \(error.localizedDescription)"
         }
@@ -374,6 +381,8 @@ final class ModelStore {
             switch selectedModel {
             case .parakeetUltra:
                 try await importParakeet(from: source)
+            case .shrutiCQ4:
+                try shrutiTranscriber.importModel(from: source)
             default:
                 try await hindiTranscriber.importModel(from: source, variant: selectedModel.rawValue)
             }
@@ -418,7 +427,11 @@ final class ModelStore {
     func deleteHindiModel(variant: String) {
         guard !isBusy else { return }
         do {
-            try hindiTranscriber.deleteModel(variant: variant)
+            if variant == SpeechModelID.shrutiCQ4.rawValue {
+                try shrutiTranscriber.deleteModel()
+            } else {
+                try hindiTranscriber.deleteModel(variant: variant)
+            }
             errorMessage = nil
             refreshStatus()
         } catch {
@@ -428,10 +441,11 @@ final class ModelStore {
 
     func transcribeSpeech(audioURL: URL, useHindiModel: Bool) async throws -> String {
         if useHindiModel {
-            guard let model = enabledInstalledModels.first(where: \.supportsMultilingualSpeech) else {
+            guard let model = enabledInstalledModels.first(where: { $0 == .shrutiCQ4 })
+                ?? enabledInstalledModels.first(where: \.supportsMultilingualSpeech) else {
                 throw ModelStoreError.hindiModelMissing
             }
-            return try await transcribeWhisper(audioURL: audioURL, variant: model.rawValue)
+            return try await transcribeMultilingual(audioURL: audioURL, variant: model.rawValue)
         }
         guard enabledInstalledModels.contains(.parakeetUltra) else { throw ModelStoreError.modelMissing }
         return try await transcribeUltra(audioURL: audioURL).text
@@ -443,7 +457,7 @@ final class ModelStore {
             throw ModelStoreError.noEnabledModel
         }
         if model == .parakeetUltra { return try await transcribeUltra(audioURL: audioURL).text }
-        return try await transcribeWhisper(audioURL: audioURL, variant: model.rawValue)
+        return try await transcribeMultilingual(audioURL: audioURL, variant: model.rawValue)
     }
 
     private var enabledInstalledModels: [SpeechModelID] {
@@ -458,17 +472,21 @@ final class ModelStore {
         return enabledInstalledModels.first
     }
 
-    private func transcribeWhisper(audioURL: URL, variant: String) async throws -> String {
+    private func transcribeMultilingual(audioURL: URL, variant: String) async throws -> String {
         guard !isBusy else { throw ModelStoreError.busy }
         isBusy = true
         status = "Transcribing offline…"
         defer { isBusy = false; refreshStatus() }
+        if variant == SpeechModelID.shrutiCQ4.rawValue {
+            return try await shrutiTranscriber.transcribe(audioURL: audioURL)
+        }
         return try await hindiTranscriber.transcribe(audioURL: audioURL, variant: variant)
     }
 
     private func isInstalled(_ model: SpeechModelID) -> Bool {
         switch model {
-        case .parakeetUltra: isReady
+        case .parakeetUltra: AsrModels.modelsExist(at: modelDirectory, version: version, encoderPrecision: encoderPrecision)
+        case .shrutiCQ4: shrutiTranscriber.isModelInstalled()
         default: hindiTranscriber.isModelInstalled(variant: model.rawValue)
         }
     }
@@ -533,7 +551,7 @@ enum ModelStoreError: LocalizedError {
         case .modelMissing:
             return "Open reel.ex and install and enable Parakeet Ultra."
         case .hindiModelMissing:
-            return "Open reel.ex and install and enable a multilingual Whisper model."
+            return "Open reel.ex and install and enable Shruti CQ4 or a multilingual Whisper model."
         case .noEnabledModel:
             return "Open reel.ex and turn on Use for transcription for an installed model."
         case .busy:
@@ -541,7 +559,7 @@ enum ModelStoreError: LocalizedError {
         case .incompleteDownload:
             return "The download did not produce a complete model. Try downloading again."
         case .incompatibleModel:
-            return "This folder does not contain a supported Parakeet Ultra or Whisper model."
+            return "The selected file or folder is not a valid model for this entry."
         case .transcriptionFailed(let reason):
             return "Transcription failed: \(reason)"
         }
